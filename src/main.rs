@@ -72,6 +72,10 @@ struct Args {
     /// Home Assistant discovery prefix; empty for no discovery
     #[arg(long, default_value = "homeassistant", value_name = "prefix")]
     mqtt_discovery_prefix: String,
+    /// Device name in Home Assistant, which entity ids are made from. Default: "TIDAL "
+    /// and the friendly name
+    #[arg(long)]
+    mqtt_device_name: Option<String>,
 }
 
 enum Out {
@@ -265,7 +269,7 @@ async fn main() -> anyhow::Result<()> {
                 prefix: args.mqtt_topic.clone(),
                 discovery_prefix: args.mqtt_discovery_prefix.clone(),
                 device_id: device_id.clone(),
-                device_name: args.friendly_name.clone(),
+                device_name: args.mqtt_device_name.clone().unwrap_or_else(|| format!("TIDAL {}", args.friendly_name)),
             };
             Some(Arc::new(mqtt::start(&url, topics, events_tx.clone())?))
         }

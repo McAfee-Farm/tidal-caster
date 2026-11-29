@@ -60,6 +60,7 @@ by is derived from it, so keep the file.
 | `--mqtt-url <url>` | MQTT broker, `mqtt://user:password@broker.example:1883`, or `mqtts://` for TLS (port 8883 by default, server certificate checked against the Mozilla roots built into the binary). Also read from the environment variable `MQTT_URL`, which keeps the password out of the process list. Without it there is no MQTT. |
 | `--mqtt-topic <prefix>` | Prefix of the MQTT topics. Default `tidal-caster`. |
 | `--mqtt-discovery-prefix <prefix>` | Home Assistant discovery prefix. Default `homeassistant`; empty for no discovery. |
+| `--mqtt-device-name <name>` | Device name in Home Assistant, which entity ids are made from. Default: `TIDAL` and the friendly name. |
 
 The app must be able to reach the host on TCP 2019 and see its mDNS announcements
 (UDP 5353).
@@ -100,7 +101,8 @@ the connection is lost. With the default prefix `tidal-caster`:
 - `tidal-caster/command`: publish `play`, `pause`, `stop`, `next` or `previous` to it.
   Retained messages on it are ignored, and so are commands while nothing is being cast.
 
-Home Assistant discovery creates a device named after `--friendly-name`, with a sensor for
+Home Assistant discovery creates a device named `TIDAL` plus the friendly name (or
+`--mqtt-device-name`), so its entities read like `sensor.tidal_living_room_state`, with a sensor for
 the state (the other fields are its attributes), a sensor for the title, and buttons for
 play, pause, next, previous and stop.
 
