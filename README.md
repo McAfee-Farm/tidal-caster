@@ -107,9 +107,7 @@ the state (the other fields are its attributes), a sensor for the title, and but
 play, pause, next, previous and stop.
 
 A command from MQTT is the receiver acting on its own: it pauses or skips, then tells the
-app what has changed, as it would after a track ends. This is covered by unit tests, but
-has not been tried with the real TIDAL app yet, so whether the app follows it is not
-confirmed.
+app what has changed, as it would after a track ends. The TIDAL app follows along.
 
 ## Open issues
 
