@@ -1,0 +1,10 @@
+# Credentials: never commit
+*.pem
+.env
+
+/target/
+/build/
+
+# Local scratch
+*.tar
+/upstream/
