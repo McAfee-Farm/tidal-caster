@@ -23,6 +23,42 @@ pub enum Event {
     QueueHttp { id: u32, status: u16, body: String },
     Resolved { seq: u32, result: Result<Track, ResolveError> },
     Player { seq: u32, event: PlayerEvent },
+    /// A command from this side (MQTT), not from the app.
+    Local(LocalCommand),
+}
+
+/// What can be asked of the receiver other than by the app. The receiver acts on it as
+/// if the app had asked, and tells the app what has changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalCommand {
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+}
+
+/// What is playing, for showing elsewhere (MQTT).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct NowPlaying {
+    /// "idle", "playing", "paused" or "buffering".
+    pub state: &'static str,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    /// URL of the album art, the largest there is.
+    pub image: String,
+    pub duration_ms: u64,
+    pub position_ms: u64,
+    /// Whether an app has a session.
+    pub casting: bool,
+}
+
+impl NowPlaying {
+    /// Equal but for the position, which changes all the time while playing.
+    fn same_apart_from_position(&self, other: &Self) -> bool {
+        Self { position_ms: 0, ..self.clone() } == Self { position_ms: 0, ..other.clone() }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -32,6 +68,8 @@ pub enum Action {
     QueueHttp { id: u32, request: HttpRequest },
     Resolve { seq: u32, server: ServerInfo, media_id: String },
     Player(PlayerCmd),
+    /// What is playing has changed (other than the position alone).
+    NowPlaying(NowPlaying),
 }
 
 // Result codes of notifyRequestResult.
@@ -174,11 +212,13 @@ pub struct Control {
     loader_task: u32,
     next_http_id: u32,
     deletes: HashMap<u32, (String, String, u32)>,
+    /// The last `Action::NowPlaying` handed out.
+    now_playing: NowPlaying,
 }
 
 impl Control {
     pub fn new() -> Self {
-        Self {
+        let mut control = Self {
             out: Vec::new(),
             sockets: Vec::new(),
             session: None,
@@ -207,7 +247,10 @@ impl Control {
             loader_task: 0,
             next_http_id: 0,
             deletes: HashMap::new(),
-        }
+            now_playing: NowPlaying::default(),
+        };
+        control.now_playing = control.current_now_playing();
+        control
     }
 
     pub fn handle(&mut self, event: Event) -> Vec<Action> {
@@ -224,8 +267,56 @@ impl Control {
             Event::QueueHttp { id, status, body } => self.queue_response(id, status, &body),
             Event::Resolved { seq, result } => self.resolved(seq, result),
             Event::Player { seq, event } => self.player_event(seq, event),
+            Event::Local(command) => self.local(command),
+        }
+        let now = self.current_now_playing();
+        if !now.same_apart_from_position(&self.now_playing) {
+            self.now_playing = now.clone();
+            self.out.push(Action::NowPlaying(now));
         }
         std::mem::take(&mut self.out)
+    }
+
+    fn local(&mut self, command: LocalCommand) {
+        if self.session.is_none() || self.queue == QueueState::Idle {
+            return tracing::debug!(?command, "ignored: nothing is being cast");
+        }
+        tracing::info!(?command, "local command");
+        match command {
+            LocalCommand::Play => self.play(&None),
+            LocalCommand::Pause => self.pause(&None),
+            LocalCommand::Stop => {
+                // Paused first: a stop on its own leaves the wish to play standing, and
+                // the state would read as buffering with nothing to buffer.
+                self.pause(&None);
+                self.stop(&None);
+            }
+            LocalCommand::Next => self.navigate(None, true),
+            LocalCommand::Previous => self.navigate(None, false),
+        }
+    }
+
+    fn current_now_playing(&self) -> NowPlaying {
+        let state = self.player_status();
+        let metadata = &self.media["metadata"];
+        let images = &metadata["images"];
+        let image = ["high", "medium", "low"].iter().map(|size| text(&images[*size], "url")).find(|url| !url.is_empty());
+        let idle = state == PlayerState::Idle;
+        NowPlaying {
+            state: match state {
+                PlayerState::Idle => "idle",
+                PlayerState::Playing => "playing",
+                PlayerState::Paused => "paused",
+                PlayerState::Buffering => "buffering",
+            },
+            title: text(metadata, "title").to_owned(),
+            artists: metadata["artists"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
+            album: text(metadata, "albumTitle").to_owned(),
+            image: image.unwrap_or("").to_owned(),
+            duration_ms: if idle { 0 } else { self.duration },
+            position_ms: if idle { 0 } else { self.progress },
+            casting: self.session.is_some(),
+        }
     }
 
     // --- Sending ---------------------------------------------------------------------
@@ -448,15 +539,21 @@ impl Control {
 
     // --- Playback -----------------------------------------------------------------------
 
+    /// The state the app is told about, and that `NowPlaying` carries.
+    fn player_status(&self) -> PlayerState {
+        match self.playback {
+            Playback::Idle => PlayerState::Idle,
+            Playback::Started => self.player_state,
+            Playback::Completed => PlayerState::Paused,
+            Playback::Preparing | Playback::Stopped if self.wanted == Wanted::Play => PlayerState::Buffering,
+            Playback::Preparing | Playback::Stopped => PlayerState::Paused,
+        }
+    }
+
     fn notify_status(&mut self) {
-        let state = match self.playback {
-            Playback::Idle => "IDLE",
-            Playback::Started => self.player_state.name(),
-            Playback::Completed => "PAUSED",
-            Playback::Preparing | Playback::Stopped if self.wanted == Wanted::Play => "BUFFERING",
-            Playback::Preparing | Playback::Stopped => "PAUSED",
-        };
-        let (progress, duration) = if state == "IDLE" { (0, 0) } else { (self.progress, self.duration) };
+        let status = self.player_status();
+        let state = status.name();
+        let (progress, duration) = if status == PlayerState::Idle { (0, 0) } else { (self.progress, self.duration) };
         self.multicast(json!({"command": "notifyPlayerStatusChanged", "playerState": state,
             "progress": progress, "duration": duration}));
     }
@@ -1167,15 +1264,24 @@ mod tests {
     struct Rig {
         control: Control,
         log: Vec<Action>,
+        now_playing: Vec<NowPlaying>,
     }
 
     impl Rig {
         fn new() -> Self {
-            Self { control: Control::new(), log: Vec::new() }
+            Self { control: Control::new(), log: Vec::new(), now_playing: Vec::new() }
         }
         fn feed(&mut self, event: Event) {
-            let actions = self.control.handle(event);
-            self.log.extend(actions);
+            for action in self.control.handle(event) {
+                match action {
+                    Action::NowPlaying(now) => self.now_playing.push(now),
+                    other => self.log.push(other),
+                }
+            }
+        }
+        /// The `Action::NowPlaying`s since the last call.
+        fn now_playing(&mut self) -> Vec<NowPlaying> {
+            std::mem::take(&mut self.now_playing)
         }
         fn app(&mut self, sock: Sock, packet: Value) {
             self.feed(Event::Packet(sock, packet));
@@ -1226,6 +1332,7 @@ mod tests {
             rig.feed(Event::Resolved { seq, result: Ok(track()) });
             rig.feed(Event::Player { seq, event: PlayerEvent::State(PlayerState::Playing) });
             rig.log.clear();
+            rig.now_playing.clear();
             rig
         }
         fn resolve_request(&mut self) -> (u32, String) {
@@ -1461,5 +1568,104 @@ mod tests {
         rig.app(2, json!({"command": "endSession", "sessionId": session, "stopCasting": true}));
         assert_eq!(rig.sent(2), ["notifySessionEnded"]);
         assert!(rig.control.session.is_none());
+    }
+
+    #[test]
+    fn a_local_pause_pauses_and_tells_the_app() {
+        let mut rig = Rig::playing(3);
+        rig.feed(Event::Local(LocalCommand::Pause));
+        assert_eq!(rig.effects(), [Action::Player(PlayerCmd::SetPlaying(false))]);
+        assert!(rig.sent(1).is_empty());
+        let seq = rig.control.playing_seq;
+        rig.feed(Event::Player { seq, event: PlayerEvent::State(PlayerState::Paused) });
+        assert_eq!(rig.sent(1), ["status:PAUSED"]);
+        let now = rig.now_playing();
+        assert_eq!(now.len(), 1);
+        assert_eq!((now[0].state, now[0].title.as_str(), now[0].casting), ("paused", "Track 3", true));
+
+        rig.feed(Event::Local(LocalCommand::Play));
+        assert_eq!(rig.effects(), [Action::Player(PlayerCmd::SetPlaying(true))]);
+    }
+
+    #[test]
+    fn a_local_next_plays_the_next_item_and_tells_the_app() {
+        let mut rig = Rig::playing(3);
+        rig.feed(Event::Local(LocalCommand::Next));
+        assert_eq!(rig.sent(1), ["media:i4", "status:BUFFERING"]);
+        assert_eq!(rig.resolve_request().1, "m4");
+        assert_eq!(rig.effects()[0], Action::Player(PlayerCmd::Stop));
+        let now = rig.now_playing();
+        assert_eq!((now.len(), now[0].state, now[0].title.as_str()), (1, "buffering", "Track 4"));
+
+        rig.feed(Event::Local(LocalCommand::Previous));
+        assert_eq!(rig.sent(1), ["media:i3", "status:BUFFERING"]);
+        rig.feed(Event::Local(LocalCommand::Stop));
+        assert_eq!(rig.sent(1), ["status:PAUSED", "status:PAUSED"]);
+        assert_eq!(rig.now_playing().last().unwrap().state, "paused");
+        assert_eq!(rig.effects().last(), Some(&Action::Player(PlayerCmd::Stop)));
+    }
+
+    #[test]
+    fn local_commands_do_nothing_without_a_session_or_a_queue() {
+        let mut rig = Rig::new();
+        for command in [LocalCommand::Play, LocalCommand::Pause, LocalCommand::Stop, LocalCommand::Next, LocalCommand::Previous] {
+            rig.feed(Event::Local(command));
+        }
+        assert!(rig.log.is_empty());
+        assert!(rig.now_playing().is_empty());
+
+        let mut rig = Rig::connected();
+        rig.now_playing();
+        for command in [LocalCommand::Play, LocalCommand::Pause, LocalCommand::Stop, LocalCommand::Next, LocalCommand::Previous] {
+            rig.feed(Event::Local(command));
+        }
+        assert!(rig.log.is_empty());
+        assert!(rig.now_playing().is_empty());
+    }
+
+    #[test]
+    fn progress_alone_does_not_repeat_now_playing() {
+        let mut rig = Rig::playing(3);
+        let seq = rig.control.playing_seq;
+        for position in [500, 1000, 1500] {
+            rig.feed(Event::Player { seq, event: PlayerEvent::Progress(position) });
+        }
+        assert_eq!(rig.sent(1), ["status:PLAYING", "status:PLAYING", "status:PLAYING"]);
+        assert!(rig.now_playing().is_empty());
+        rig.feed(Event::Player { seq, event: PlayerEvent::State(PlayerState::Paused) });
+        let now = rig.now_playing();
+        assert_eq!((now.len(), now[0].state, now[0].position_ms), (1, "paused", 1500));
+    }
+
+    #[test]
+    fn now_playing_carries_what_the_app_sent_about_the_track() {
+        let mut rig = Rig::connected();
+        assert_eq!(rig.now_playing(), [NowPlaying { state: "idle", casting: true, ..Default::default() }]);
+        let mut packet = load_packet(3, false);
+        packet["currentMediaInfo"]["metadata"] = json!({"title": "Song", "artists": ["A", "B"], "albumTitle": "Album",
+            "duration": 215000, "images": {"medium": {"url": "https://img.example/m.jpg"}, "low": {"url": "https://img.example/l.jpg"}}});
+        rig.app(1, packet);
+        let now = rig.now_playing();
+        assert_eq!(
+            now,
+            [NowPlaying {
+                state: "paused",
+                title: "Song".into(),
+                artists: vec!["A".into(), "B".into()],
+                album: "Album".into(),
+                image: "https://img.example/m.jpg".into(),
+                duration_ms: 215000,
+                position_ms: 0,
+                casting: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn now_playing_returns_to_idle_when_casting_stops() {
+        let mut rig = Rig::playing(3);
+        let session = rig.control.session_id();
+        rig.app(1, json!({"command": "endSession", "sessionId": session, "stopCasting": true}));
+        assert_eq!(rig.now_playing(), [NowPlaying { state: "idle", ..Default::default() }]);
     }
 }

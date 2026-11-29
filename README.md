@@ -4,7 +4,7 @@ A TIDAL Connect receiver for [Snapcast](https://github.com/badaix/snapcast). It 
 in the TIDAL app as a device to cast to, and plays what the app sends into a snapserver
 TCP source, so the music can be heard in every Snapcast room.
 
-One static binary in a container image of about 7 MB. No sound card, Avahi, D-Bus or
+One static binary in a container image of about 8 MB. No sound card, Avahi, D-Bus or
 FFmpeg is involved.
 
 > [!IMPORTANT]
@@ -25,7 +25,7 @@ Then run the receiver on the same host, for example with Compose:
 ```yaml
 services:
   tidal:
-    image: ghcr.io/mcafee-farm/tidal-caster:0.2
+    image: ghcr.io/mcafee-farm/tidal-caster:0.3
     restart: unless-stopped
     network_mode: host   # mDNS, and the port the app connects to
     user: "1000:1000"    # must be able to read the certificate
@@ -57,6 +57,9 @@ by is derived from it, so keep the file.
 | `--machine-id-path <file>` | Default `/etc/machine-id`. |
 | `--additional-seed <text>` | Mixed into the device id; a different value is a different device to the app. |
 | `--log-level <level>` | `trace`, `debug`, `info` (default), `warn` or `error`. Tokens are never logged. |
+| `--mqtt-url <url>` | MQTT broker, `mqtt://user:password@broker.example:1883`, or `mqtts://` for TLS (port 8883 by default, server certificate checked against the Mozilla roots built into the binary). Also read from the environment variable `MQTT_URL`, which keeps the password out of the process list. Without it there is no MQTT. |
+| `--mqtt-topic <prefix>` | Prefix of the MQTT topics. Default `tidal-caster`. |
+| `--mqtt-discovery-prefix <prefix>` | Home Assistant discovery prefix. Default `homeassistant`; empty for no discovery. |
 
 The app must be able to reach the host on TCP 2019 and see its mDNS announcements
 (UDP 5353).
@@ -75,6 +78,36 @@ The app must be able to reach the host on TCP 2019 and see its mDNS announcement
 - **Survives the snapserver restarting.** Audio is discarded at the playback rate while it
   is away, so the position in the app stays right, and the connection is retried every 5 s.
 - **Volume is left to Snapcast.** The app's volume slider is accepted and does nothing.
+
+## MQTT and Home Assistant
+
+With `--mqtt-url` the receiver connects to an MQTT broker, and reconnects every 5 s when
+the connection is lost. With the default prefix `tidal-caster`:
+
+- `tidal-caster/availability`: `online`, or `offline` when the receiver stops or the
+  broker loses it. Retained.
+- `tidal-caster/state`: retained JSON, published when the state, track or session
+  changes. Not on every position update; `position` is as of `position_updated_at`.
+
+  ```json
+  {"state": "playing", "title": "Song", "artist": "A, B", "album": "Album",
+   "image": "https://...", "duration": 215, "position": 61,
+   "position_updated_at": "2026-01-01T12:00:00Z", "casting": true}
+  ```
+
+  `state` is `idle`, `playing`, `paused` or `buffering`; `duration` and `position` are in
+  seconds; `casting` is whether an app has a session.
+- `tidal-caster/command`: publish `play`, `pause`, `stop`, `next` or `previous` to it.
+  Retained messages on it are ignored, and so are commands while nothing is being cast.
+
+Home Assistant discovery creates a device named after `--friendly-name`, with a sensor for
+the state (the other fields are its attributes), a sensor for the title, and buttons for
+play, pause, next, previous and stop.
+
+A command from MQTT is the receiver acting on its own: it pauses or skips, then tells the
+app what has changed, as it would after a track ends. This is covered by unit tests, but
+has not been tried with the real TIDAL app yet, so whether the app follows it is not
+confirmed.
 
 ## Open issues
 
@@ -101,6 +134,7 @@ src/player.rs     decoding, buffering and pacing
 src/source.rs     the stream on the CDN as a seekable reader
 src/sink.rs       the connection to the snapserver
 src/mdns.rs       discovery
+src/mqtt.rs       the optional MQTT interface
 ```
 
 Images are built by GitHub Actions: `main` is published as `:main`, and a tag `v1.2.3` as

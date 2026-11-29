@@ -6,6 +6,7 @@
 mod control;
 mod device_id;
 mod mdns;
+mod mqtt;
 mod player;
 mod queue;
 mod sink;
@@ -62,6 +63,15 @@ struct Args {
     /// trace, debug, info, warn or error
     #[arg(long, default_value = "info")]
     log_level: tracing::Level,
+    /// MQTT broker, mqtt://[user:password@]host[:port] or mqtts://...; without it, no MQTT
+    #[arg(long, env = "MQTT_URL", value_name = "url", hide_env_values = true)]
+    mqtt_url: Option<String>,
+    /// Prefix of the MQTT topics
+    #[arg(long, default_value = "tidal-caster", value_name = "prefix")]
+    mqtt_topic: String,
+    /// Home Assistant discovery prefix; empty for no discovery
+    #[arg(long, default_value = "homeassistant", value_name = "prefix")]
+    mqtt_discovery_prefix: String,
 }
 
 enum Out {
@@ -90,6 +100,7 @@ async fn control_loop(
     player: std::sync::mpsc::Sender<player::PlayerCmd>,
     http: Arc<dyn tidal::Http>,
     resolver: Arc<tidal::Resolver>,
+    mqtt: Option<Arc<mqtt::Mqtt>>,
 ) {
     use control::{Action, Event};
     let mut control = control::Control::new();
@@ -126,6 +137,12 @@ async fn control_loop(
                 Action::Player(cmd) => {
                     if player.send(cmd).is_err() {
                         tracing::error!("the player has stopped");
+                    }
+                }
+                Action::NowPlaying(now) => {
+                    tracing::debug!(state = now.state, title = %now.title, "now playing");
+                    if let Some(mqtt) = &mqtt {
+                        mqtt.publish_state(now);
                     }
                 }
             }
@@ -239,6 +256,20 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(%device_id, "device id");
 
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<control::Event>();
+    let mqtt = match args.mqtt_url.as_deref().filter(|url| !url.is_empty()) {
+        None => None,
+        Some(url) => {
+            let url = mqtt::parse_url(url).context("--mqtt-url")?;
+            tracing::info!(broker = ?url, topic = args.mqtt_topic, "MQTT");
+            let topics = mqtt::Topics {
+                prefix: args.mqtt_topic.clone(),
+                discovery_prefix: args.mqtt_discovery_prefix.clone(),
+                device_id: device_id.clone(),
+                device_name: args.friendly_name.clone(),
+            };
+            Some(Arc::new(mqtt::start(&url, topics, events_tx.clone())?))
+        }
+    };
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let player = {
         let events_tx = events_tx.clone();
@@ -248,7 +279,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let http: Arc<dyn tidal::Http> = Arc::new(tidal::UreqHttp::new());
     let resolver = Arc::new(tidal::Resolver::new(http.clone(), args.clientid.clone()));
-    tokio::spawn(control_loop(events_rx, events_tx.clone(), registry.clone(), player, http, resolver));
+    tokio::spawn(control_loop(events_rx, events_tx.clone(), registry.clone(), player, http, resolver, mqtt.clone()));
     let hub = Hub { events: events_tx, registry, next_sock: Arc::new(AtomicU32::new(1)) };
 
     let listener = TcpListener::bind(("0.0.0.0", args.websocket_port))
@@ -284,5 +315,8 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     tracing::info!("stopping");
+    if let Some(mqtt) = mqtt {
+        mqtt.stop().await;
+    }
     Ok(())
 }
