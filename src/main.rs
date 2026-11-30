@@ -34,48 +34,71 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 #[command(version, about)]
 struct Args {
     /// Name shown in the TIDAL app's device list
-    #[arg(short = 'f', long, default_value = "TidalConnect")]
+    #[arg(short = 'f', long, env = "TIDAL_CASTER_FRIENDLY_NAME", default_value = "TidalConnect")]
     friendly_name: String,
-    /// Model name, also the start of the mDNS instance name
-    #[arg(short = 'm', long, default_value = "TidalConnect")]
-    model_name: String,
+    /// Model name, also the start of the mDNS instance name. Default: the friendly name
+    #[arg(short = 'm', long, env = "TIDAL_CASTER_MODEL_NAME")]
+    model_name: Option<String>,
     /// Port the app connects to
-    #[arg(short = 'p', long, default_value_t = 2019)]
+    #[arg(short = 'p', long, env = "TIDAL_CASTER_WEBSOCKET_PORT", default_value_t = 2019)]
     websocket_port: u16,
     /// Device certificate and private key, one PEM file
-    #[arg(long)]
+    #[arg(long, env = "TIDAL_CASTER_CERTIFICATE_PATH")]
     tc_certificate_path: PathBuf,
     /// The device id is derived from the first line of this file
-    #[arg(long, default_value = "/etc/machine-id")]
+    #[arg(long, env = "TIDAL_CASTER_MACHINE_ID_PATH", default_value = "/etc/machine-id")]
     machine_id_path: PathBuf,
     /// Mixed into the device id; a different value makes this a different device to the app
-    #[arg(long, default_value = "")]
+    #[arg(long, env = "TIDAL_CASTER_ADDITIONAL_SEED", default_value = "")]
     additional_seed: String,
-    /// Address to advertise; repeatable. Default: every address of every interface
-    #[arg(long)]
+    /// Address to advertise; repeatable, or comma-separated. Default: every address of
+    /// every interface
+    #[arg(long, env = "TIDAL_CASTER_ADVERTISE_ADDRESS", value_delimiter = ',')]
     advertise_address: Vec<IpAddr>,
     /// Snapserver TCP source to play into
-    #[arg(long, value_name = "host:port")]
+    #[arg(long, env = "TIDAL_CASTER_SNAPCAST_SINK", value_name = "host:port")]
     snapcast_sink: String,
     /// TIDAL client id used to resolve tracks
-    #[arg(long)]
+    #[arg(long, env = "TIDAL_CASTER_CLIENT_ID")]
     clientid: String,
     /// trace, debug, info, warn or error
-    #[arg(long, default_value = "info")]
+    #[arg(long, env = "TIDAL_CASTER_LOG_LEVEL", default_value = "info")]
     log_level: tracing::Level,
     /// MQTT broker, mqtt://[user:password@]host[:port] or mqtts://...; without it, no MQTT
-    #[arg(long, env = "MQTT_URL", value_name = "url", hide_env_values = true)]
+    #[arg(long, env = "TIDAL_CASTER_MQTT_URL", value_name = "url", hide_env_values = true)]
     mqtt_url: Option<String>,
     /// Prefix of the MQTT topics
-    #[arg(long, default_value = "tidal-caster", value_name = "prefix")]
+    #[arg(long, env = "TIDAL_CASTER_MQTT_TOPIC", default_value = "tidal-caster", value_name = "prefix")]
     mqtt_topic: String,
     /// Home Assistant discovery prefix; empty for no discovery
-    #[arg(long, default_value = "homeassistant", value_name = "prefix")]
+    #[arg(long, env = "TIDAL_CASTER_MQTT_DISCOVERY_PREFIX", default_value = "homeassistant", value_name = "prefix")]
     mqtt_discovery_prefix: String,
     /// Device name in Home Assistant, which entity ids are made from. Default: "TIDAL "
     /// and the friendly name
-    #[arg(long)]
+    #[arg(long, env = "TIDAL_CASTER_MQTT_DEVICE_NAME")]
     mqtt_device_name: Option<String>,
+}
+
+const ENV_PREFIX: &str = "TIDAL_CASTER_";
+/// The one variable whose empty value means something (no discovery).
+const MEANINGFUL_WHEN_EMPTY: &str = "TIDAL_CASTER_MQTT_DISCOVERY_PREFIX";
+
+/// Variables that are set but empty, as an env file leaves them when a value is blanked
+/// out. They are to count as not set.
+fn empty_variables(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    vars.filter(|(name, value)| name.starts_with(ENV_PREFIX) && name != MEANINGFUL_WHEN_EMPTY && value.is_empty())
+        .map(|(name, _)| name)
+        .collect()
+}
+
+impl Args {
+    /// Fills in what depends on other settings or on names from earlier versions.
+    fn finish(mut self, legacy_mqtt_url: Option<String>) -> Self {
+        // 0.3.0 read the broker from MQTT_URL.
+        self.mqtt_url = self.mqtt_url.or(legacy_mqtt_url).filter(|url| !url.is_empty());
+        self.model_name.get_or_insert_with(|| self.friendly_name.clone());
+        self
+    }
 }
 
 enum Out {
@@ -249,9 +272,16 @@ async fn serve(stream: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, hub: 
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+fn main() -> anyhow::Result<()> {
+    // Before any thread exists: the environment may only be changed single-threaded.
+    for name in empty_variables(std::env::vars()) {
+        unsafe { std::env::remove_var(name) };
+    }
+    let args = Args::parse().finish(std::env::var("MQTT_URL").ok());
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
+}
+
+async fn run(args: Args) -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_target(false).with_max_level(args.log_level).init();
 
     let acceptor = tls_acceptor(&args.tc_certificate_path)?;
@@ -292,7 +322,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(port = args.websocket_port, "listening");
 
     let _mdns = mdns::Mdns::advertise(&mdns::Advertisement {
-        model_name: args.model_name,
+        model_name: args.model_name.unwrap_or_default(),
         friendly_name: args.friendly_name,
         device_id,
         port: args.websocket_port,
@@ -323,4 +353,64 @@ async fn main() -> anyhow::Result<()> {
         mqtt.stop().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REQUIRED: [&str; 7] =
+        ["tidal-caster", "--snapcast-sink", "s:1", "--tc-certificate-path", "/c.pem", "--clientid", "id"];
+
+    // One test: the environment belongs to the whole process.
+    #[test]
+    fn every_setting_can_come_from_the_environment_and_flags_win() {
+        let set = |name: &str, value: &str| unsafe { std::env::set_var(name, value) };
+        set("TIDAL_CASTER_SNAPCAST_SINK", "127.0.0.1:4955");
+        set("TIDAL_CASTER_CERTIFICATE_PATH", "/run/device.pem");
+        set("TIDAL_CASTER_CLIENT_ID", "client");
+        set("TIDAL_CASTER_FRIENDLY_NAME", "Kitchen");
+        set("TIDAL_CASTER_WEBSOCKET_PORT", "2020");
+        set("TIDAL_CASTER_ADVERTISE_ADDRESS", "192.0.2.1,2001:db8::1");
+        set("TIDAL_CASTER_LOG_LEVEL", "debug");
+        set("TIDAL_CASTER_MQTT_URL", "mqtt://broker.example");
+        set("TIDAL_CASTER_MQTT_DISCOVERY_PREFIX", "");
+
+        let args = Args::try_parse_from(["tidal-caster"]).unwrap().finish(Some("mqtt://old.example".into()));
+        assert_eq!(args.snapcast_sink, "127.0.0.1:4955");
+        assert_eq!(args.tc_certificate_path, PathBuf::from("/run/device.pem"));
+        assert_eq!((args.clientid.as_str(), args.friendly_name.as_str(), args.websocket_port), ("client", "Kitchen", 2020));
+        assert_eq!(args.model_name.as_deref(), Some("Kitchen"), "the model name follows the friendly name");
+        assert_eq!(args.advertise_address, ["192.0.2.1".parse::<IpAddr>().unwrap(), "2001:db8::1".parse().unwrap()]);
+        assert_eq!(args.log_level, tracing::Level::DEBUG);
+        assert_eq!(args.mqtt_url.as_deref(), Some("mqtt://broker.example"), "the new name wins over MQTT_URL");
+        assert_eq!(args.mqtt_discovery_prefix, "", "an empty discovery prefix is a setting");
+        assert_eq!(args.mqtt_topic, "tidal-caster");
+
+        let args = Args::try_parse_from(["tidal-caster", "--friendly-name", "Hall", "--model-name", "M", "-p", "1"])
+            .unwrap()
+            .finish(None);
+        assert_eq!((args.friendly_name.as_str(), args.model_name.as_deref(), args.websocket_port), ("Hall", Some("M"), 1));
+
+        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with(ENV_PREFIX)) {
+            unsafe { std::env::remove_var(name) };
+        }
+        assert!(Args::try_parse_from(["tidal-caster"]).is_err(), "three settings are required");
+        let args = Args::try_parse_from(REQUIRED).unwrap();
+        assert_eq!(args.mqtt_url, None);
+        assert_eq!(args.finish(Some("mqtt://old.example".into())).mqtt_url.as_deref(), Some("mqtt://old.example"));
+        assert_eq!(Args::try_parse_from(REQUIRED).unwrap().finish(Some(String::new())).mqtt_url, None);
+    }
+
+    #[test]
+    fn blank_variables_count_as_not_set_except_the_discovery_prefix() {
+        let vars = [
+            ("TIDAL_CASTER_MQTT_URL", ""),
+            ("TIDAL_CASTER_FRIENDLY_NAME", "x"),
+            ("TIDAL_CASTER_MQTT_DISCOVERY_PREFIX", ""),
+            ("OTHER", ""),
+        ];
+        let empty = empty_variables(vars.iter().map(|(n, v)| (n.to_string(), v.to_string())));
+        assert_eq!(empty, ["TIDAL_CASTER_MQTT_URL"]);
+    }
 }

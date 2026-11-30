@@ -25,42 +25,50 @@ Then run the receiver on the same host, for example with Compose:
 ```yaml
 services:
   tidal:
-    image: ghcr.io/mcafee-farm/tidal-caster:0.3
+    image: ghcr.io/mcafee-farm/tidal-caster:0.4
     restart: unless-stopped
     network_mode: host   # mDNS, and the port the app connects to
     user: "1000:1000"    # must be able to read the certificate
     read_only: true
     cap_drop: [ALL]
-    command:
-      - --friendly-name=Living room
-      - --snapcast-sink=127.0.0.1:4955
-      - --tc-certificate-path=/run/tidal/device.pem
-      - --clientid=${TIDAL_CLIENT_ID}
+    env_file: .env
     volumes:
       - ./device.pem:/run/tidal/device.pem:ro
       - ./machine-id:/etc/machine-id:ro
+```
+
+and next to it a `.env`:
+
+```sh
+TIDAL_CASTER_FRIENDLY_NAME=Living room
+TIDAL_CASTER_SNAPCAST_SINK=127.0.0.1:4955
+TIDAL_CASTER_CERTIFICATE_PATH=/run/tidal/device.pem
+TIDAL_CASTER_CLIENT_ID=your-client-id
 ```
 
 `machine-id` is any stable line of text, for instance from
 `tr -d - < /proc/sys/kernel/random/uuid > machine-id`. The id the app remembers the device
 by is derived from it, so keep the file.
 
-| Option | |
-|---|---|
-| `--snapcast-sink <host:port>` | The snapserver TCP source to play into. Required. |
-| `--tc-certificate-path <file>` | Device certificate and private key, one PEM file. Required. |
-| `--clientid <id>` | The client id that belongs to the certificate. Required. |
-| `--friendly-name <name>` | Name in the app's device list. |
-| `--model-name <name>` | Model name; also the start of the mDNS instance name. |
-| `--websocket-port <port>` | Port the app connects to. Default 2019. |
-| `--advertise-address <ip>` | Address to announce over mDNS; repeatable. Default: every address of every interface, which on a host with container bridges includes some a phone cannot reach. |
-| `--machine-id-path <file>` | Default `/etc/machine-id`. |
-| `--additional-seed <text>` | Mixed into the device id; a different value is a different device to the app. |
-| `--log-level <level>` | `trace`, `debug`, `info` (default), `warn` or `error`. Tokens are never logged. |
-| `--mqtt-url <url>` | MQTT broker, `mqtt://user:password@broker.example:1883`, or `mqtts://` for TLS (port 8883 by default, server certificate checked against the Mozilla roots built into the binary). Also read from the environment variable `MQTT_URL`, which keeps the password out of the process list. Without it there is no MQTT. |
-| `--mqtt-topic <prefix>` | Prefix of the MQTT topics. Default `tidal-caster`. |
-| `--mqtt-discovery-prefix <prefix>` | Home Assistant discovery prefix. Default `homeassistant`; empty for no discovery. |
-| `--mqtt-device-name <name>` | Device name in Home Assistant, which entity ids are made from. Default: `TIDAL` and the friendly name. |
+Every setting is an environment variable and also a command-line option; an option wins
+over its variable. A variable that is set but empty counts as not set.
+
+| Variable | Option | |
+|---|---|---|
+| `TIDAL_CASTER_SNAPCAST_SINK` | `--snapcast-sink <host:port>` | The snapserver TCP source to play into. Required. |
+| `TIDAL_CASTER_CERTIFICATE_PATH` | `--tc-certificate-path <file>` | Device certificate and private key, one PEM file. Required. |
+| `TIDAL_CASTER_CLIENT_ID` | `--clientid <id>` | The client id that belongs to the certificate. Required. |
+| `TIDAL_CASTER_FRIENDLY_NAME` | `--friendly-name <name>` | Name in the app's device list. |
+| `TIDAL_CASTER_MODEL_NAME` | `--model-name <name>` | Model name; also the start of the mDNS instance name. Default: the friendly name. |
+| `TIDAL_CASTER_WEBSOCKET_PORT` | `--websocket-port <port>` | Port the app connects to. Default 2019. |
+| `TIDAL_CASTER_ADVERTISE_ADDRESS` | `--advertise-address <ip>` | Address to announce over mDNS; comma-separated for several (the option may also be repeated). Default: every address of every interface, which on a host with container bridges includes some a phone cannot reach. |
+| `TIDAL_CASTER_MACHINE_ID_PATH` | `--machine-id-path <file>` | Default `/etc/machine-id`. |
+| `TIDAL_CASTER_ADDITIONAL_SEED` | `--additional-seed <text>` | Mixed into the device id; a different value is a different device to the app. |
+| `TIDAL_CASTER_LOG_LEVEL` | `--log-level <level>` | `trace`, `debug`, `info` (default), `warn` or `error`. Tokens are never logged. |
+| `TIDAL_CASTER_MQTT_URL` | `--mqtt-url <url>` | MQTT broker, `mqtt://user:password@broker.example:1883`, or `mqtts://` for TLS (port 8883 by default, server certificate checked against the Mozilla roots built into the binary). Prefer the variable: it keeps the password out of the process list. Without it there is no MQTT. |
+| `TIDAL_CASTER_MQTT_TOPIC` | `--mqtt-topic <prefix>` | Prefix of the MQTT topics. Default `tidal-caster`. |
+| `TIDAL_CASTER_MQTT_DISCOVERY_PREFIX` | `--mqtt-discovery-prefix <prefix>` | Home Assistant discovery prefix. Default `homeassistant`; empty for no discovery. |
+| `TIDAL_CASTER_MQTT_DEVICE_NAME` | `--mqtt-device-name <name>` | Device name in Home Assistant, which entity ids are made from. Default: `TIDAL` and the friendly name. |
 
 The app must be able to reach the host on TCP 2019 and see its mDNS announcements
 (UDP 5353).
@@ -82,7 +90,7 @@ The app must be able to reach the host on TCP 2019 and see its mDNS announcement
 
 ## MQTT and Home Assistant
 
-With `--mqtt-url` the receiver connects to an MQTT broker, and reconnects every 5 s when
+With `TIDAL_CASTER_MQTT_URL` set, the receiver connects to an MQTT broker, and reconnects every 5 s when
 the connection is lost. With the default prefix `tidal-caster`:
 
 - `tidal-caster/availability`: `online`, or `offline` when the receiver stops or the
